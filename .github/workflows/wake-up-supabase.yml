@@ -1,78 +1,102 @@
+
 name: Wake Up Supabase
 
 on:
   schedule:
-    - cron: "0 6 * * *"   # Runs automatically every day at 06:00 UTC
-  workflow_dispatch:       # Allows manual trigger
+    # 03:17, 11:17 e 19:17 no horário de Brasília
+    - cron: "17 6,14,22 * * *"
+
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   ping-projects:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
 
     steps:
-      - name: Ping Supabase projects
+      - name: Check Supabase database activity
         env:
           SUPABASE_PROJECTS_JSON: ${{ secrets.SUPABASE_PROJECTS_JSON }}
         run: |
-          if [ -z "$SUPABASE_PROJECTS_JSON" ]; then
-            echo "❌ Secret SUPABASE_PROJECTS_JSON is not set."
-            echo "Go to Settings → Secrets and variables → Actions and add it."
-            exit 1
-          fi
+          python3 <<'PY'
+          import json
+          import os
+          import sys
+          import urllib.request
+          import urllib.error
 
-          python3 -c '
-          import json, os, urllib.request, urllib.error, sys
+          raw = os.environ.get("SUPABASE_PROJECTS_JSON", "")
 
-          data = os.environ.get("SUPABASE_PROJECTS_JSON", "[]")
-          try:
-              projects = json.loads(data)
-          except Exception as e:
-              print(f"❌ Could not parse SUPABASE_PROJECTS_JSON: {e}")
+          if not raw:
+              print("ERROR: SUPABASE_PROJECTS_JSON secret is missing.")
               sys.exit(1)
 
-          print(f"📦 Found {len(projects)} Supabase project(s).\n")
-          has_error = False
+          try:
+              projects = json.loads(raw)
+              if not isinstance(projects, list) or not projects:
+                  raise ValueError("Expected a non-empty JSON array.")
+          except Exception as error:
+              print(f"ERROR: Invalid project configuration: {error}")
+              sys.exit(1)
 
-          for idx, proj in enumerate(projects):
-              url = proj.get("url", "").rstrip("/")
-              key = proj.get("anon_key", "").strip()
-              name = proj.get("name", f"project-{idx+1}")
+          failures = 0
 
-              display_name = f"{name} ({url})"
+          for project in projects:
+              name = project.get("name", "Supabase project")
+              url = project.get("url", "").rstrip("/")
+              key = project.get("anon_key", "").strip()
 
               if not url or not key:
-                  print(f"❌ Skipping [{name}] — missing url or anon_key in JSON.")
-                  has_error = True
+                  print(f"ERROR: Missing URL or public key for {name}.")
+                  failures += 1
                   continue
 
-              # Target Auth Health endpoint which reliably responds HTTP 200 across all key types
-              target_url = f"{url}/auth/v1/health"
-              print(f"🌐 Pinging Database: {display_name}")
+              if not key.startswith("sb_publishable_"):
+                  print(f"ERROR: Expected a publishable key for {name}.")
+                  failures += 1
+                  continue
 
-              req = urllib.request.Request(
-                  target_url,
+              endpoint = (
+                  f"{url}/rest/v1/keepalive_heartbeat"
+                  "?select=id&limit=1"
+              )
+
+              request = urllib.request.Request(
+                  endpoint,
+                  method="GET",
                   headers={
                       "apikey": key,
-                      "Authorization": f"Bearer {key}"
+                      "Accept": "application/json",
+                      "Cache-Control": "no-cache"
                   }
               )
 
               try:
-                  with urllib.request.urlopen(req, timeout=20) as response:
-                      code = response.getcode()
-                      print(f"✅ {display_name} responded with HTTP {code} — project is active!\n")
-              except urllib.error.HTTPError as e:
-                  if e.code in (200, 204):
-                      print(f"✅ {display_name} responded with HTTP {e.code} — project is active!\n")
-                  else:
-                      print(f"❌ {display_name} FAILED with HTTP {e.code}: {e.reason}")
-                      print(f"   Check your URL and API Key for this project.\n")
-                      has_error = True
-              except Exception as e:
-                  print(f"❌ Connection error for {display_name}: {e}\n")
-                  has_error = True
+                  with urllib.request.urlopen(request, timeout=20) as response:
+                      data = json.loads(response.read().decode("utf-8"))
 
-          if has_error:
-              print("💥 One or more project pings failed. Check the logs above.")
+                      if response.status != 200:
+                          raise RuntimeError(f"HTTP {response.status}")
+
+                      if not isinstance(data, list) or len(data) == 0:
+                          raise RuntimeError("Heartbeat row was not found.")
+
+                      print(f"SUCCESS: {name} database responded correctly.")
+
+              except urllib.error.HTTPError as error:
+                  print(f"ERROR: {name} returned HTTP {error.code}.")
+                  failures += 1
+
+              except Exception as error:
+                  print(f"ERROR: {name} database check failed: {error}")
+                  failures += 1
+
+          if failures:
+              print(f"FAILED: {failures} project(s) did not pass.")
               sys.exit(1)
-          '
+
+          print("SUCCESS: All Supabase database checks passed.")
+          PY
